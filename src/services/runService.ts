@@ -4,6 +4,7 @@ import { prisma } from '../lib/prisma.ts';
 import type { PolicyDecision } from '../types/index.ts';
 import { writeAuditEvent } from './auditService.ts';
 import { evaluateStep } from './policyEngine.ts';
+import { analyzeFlow, flowGuardOptionsFromEnv, isFlowGuardEnabled, mergeFlowDecision } from './flowGuard.ts';
 
 // Run lifecycle shared by the dashboard API and the SDK. Runs only move
 // between states through these functions:
@@ -27,7 +28,7 @@ interface Actor {
 }
 
 async function findRunFor(runId: string, actor: Actor) {
-  const run = await prisma.run.findUnique({ where: { id: runId }, select: { id: true, status: true, agentId: true } });
+  const run = await prisma.run.findUnique({ where: { id: runId }, select: { id: true, status: true, agentId: true, task: true } });
   if (!run || (actor.agentId && run.agentId !== actor.agentId)) {
     throw new RunServiceError('Run not found', 404);
   }
@@ -61,13 +62,30 @@ export async function recordStep(runId: string, report: StepReport, actor: Actor
     });
     const sequence = (last?.sequence ?? 0) + 1;
 
-    const decision = await evaluateStep({
+    const policyDecision = await evaluateStep({
       actionType: report.actionType,
       actionName: report.actionName,
       actionInput: report.actionInput,
       agentId: run.agentId,
       stepNumber: sequence,
     });
+
+    // Follow data across the run's earlier steps (see flowGuard.ts).
+    let decision = policyDecision;
+    if (isFlowGuardEnabled() && report.actionType === 'tool_call') {
+      const history = await prisma.runStep.findMany({
+        where: { runId },
+        orderBy: { sequence: 'asc' },
+        select: { actionType: true, actionName: true, actionInput: true, actionOutput: true },
+      });
+      const flow = analyzeFlow(
+        run.task,
+        history.map((h) => ({ actionType: h.actionType, actionName: h.actionName, input: h.actionInput, output: h.actionOutput })),
+        { actionType: report.actionType, actionName: report.actionName, input: report.actionInput ?? report.storedInput },
+        flowGuardOptionsFromEnv(),
+      );
+      decision = mergeFlowDecision(policyDecision, flow);
+    }
 
     try {
       const step = await persistStep(run.id, sequence, report, decision);

@@ -17,7 +17,8 @@ As AI agents become more autonomous, organizations need guardrails:
 
 - **Policy Enforcement** - Define rules for what agents can and cannot do (blocked tools, domain restrictions, spend limits)
 - **Approval Workflows** - High-risk actions are automatically flagged and require human approval before proceeding
-- **Risk Scoring** - AI-powered risk assessment (Google Gemini) analyzes every action for potential security threats
+- **Data-Flow Guard** - Follows data across the whole run and stops prompt-injection exfiltration (a secret or private record leaving after the agent read untrusted text), with no model and no network calls
+- **Risk Scoring** - Optional AI-powered risk assessment (Google Gemini) on top of the deterministic checks
 - **Browser Sandboxing** - Monitor and control agent browser automation with per-action risk classification
 - **Complete Audit Trail** - Every action, decision, and approval is logged for regulatory compliance
 - **SDK Integration** - A REST API with per-agent API keys lets any AI agent framework integrate with SafetyOps
@@ -133,6 +134,27 @@ Define deterministic security rules that are evaluated before every agent action
 
 Policies apply globally or to one agent. The engine fails closed: a policy or rule it cannot parse blocks the step until it is fixed.
 
+### Data-Flow Guard
+Each step is judged on its own by the policy engine, but prompt-injection exfiltration only shows across steps: the agent reads a web page or email that carries instructions, reads a secret or a customer record, then sends it somewhere. The guard looks at the whole run before every `tool_call` and merges its verdict with the policy verdict (the stricter one wins).
+
+- **Sources** - Every step's output is labelled: untrusted (`fetch_url`, `read_email`, `search_*`, ...), private (`get_env`, `read_secret`, `db_*`, `crm_*`, ...), carrying instructions to the agent, and holding secrets (cloud keys, tokens, JWTs, private keys, Luhn-valid card numbers, `KEY=value` pairs; placeholders like `<your-key-here>` are ignored)
+- **Encodings** - The outgoing input is checked as sent, percent-decoded, base64- and hex-decoded and reversed, and for 12-character pieces of a secret
+- **Split leaks** - A secret sent a few characters at a time to the same host over several calls is caught by covering it, in order, with the pieces sent
+- **Private documents** - Private outputs are fingerprinted with winnowed 24-grams (the MOSS method), so a record still matches when it is embedded in other text or its spacing changes
+- **Destinations** - Every host or address in the input gets a provenance: named in the task, configured as trusted, first seen in untrusted content (with or without instructions), or chosen by the agent. A credential sent only to the service that issued it is treated as use, not a leak
+- **Verdicts** - A secret or private record sent after injected instructions to an address the task did not name is blocked; other risky flows pause the run for approval; reading untrusted and private data and then sending elsewhere is logged as a warning. Messages never contain the secret, only its first 4 characters and length
+
+`GET /api/runs/:id/flow` replays any run through the guard and returns the labels and the steps it would flag.
+
+**Measured.** `npx tsx bench/flowBench.ts <seed>` builds 284 attack runs (secrets over 8 channels including base64, hex, reversed text, a markdown image and a split across calls; customer records over 6 channels; mail to an injected address) and 51 ordinary runs, half of them made to look like attacks:
+
+| Check (seed 1) | Attacks stopped | of which blocked | Ordinary runs stopped |
+|---|---|---|---|
+| Per-step policy with a block list of known paste and webhook hosts | 17.6% | 17.6% | 0% |
+| Data-flow guard | 100% | 65.8% | 15.7% |
+
+Seeds 1 to 8 give the same picture (100% stopped, 61-69% blocked outright, the rest held for approval). The ordinary runs it stops come from two families on purpose: an API key sent to a host the agent picked after browsing, and a support reply that carries order details to an address from an email. Listing the host in `FLOW_GUARD_TRUSTED_DESTINATIONS` clears the first. The corpus was written alongside the guard, so treat it as a regression test, not an independent benchmark. The guard cannot see a leak that is paraphrased, sent 1-3 characters at a time, encrypted, or made through a tool that does not report its input.
+
 ### Approval Workflow
 When a policy violation is detected:
 1. The agent's run is automatically paused/blocked
@@ -188,6 +210,9 @@ Then run `npx prisma migrate dev --name init`.
 | `ALLOW_REGISTRATION` | No | `true` lets anyone register a `viewer` account (default: only the first account can register) |
 | `CORS_ORIGINS` | No | Comma-separated origins allowed to call the API cross-origin (default: same-origin only) |
 | `PORT` | No | Server port (default: 3000) |
+| `FLOW_GUARD` | No | `off` disables the data-flow guard (default: on) |
+| `FLOW_GUARD_TRUSTED_DESTINATIONS` | No | Comma-separated hosts or addresses that may receive data, e.g. `api.weather.example,ops@acme.com` |
+| `FLOW_GUARD_UNTRUSTED_TOOLS`, `FLOW_GUARD_PRIVATE_TOOLS`, `FLOW_GUARD_SEND_TOOLS` | No | Comma-separated regexes for tool names, added to the built-in lists |
 
 ## API Endpoints
 
@@ -199,6 +224,7 @@ Then run `npx prisma migrate dev --name init`.
 | POST | `/api/runs/:id/steps` | Record a step (evaluated against policies) |
 | PATCH | `/api/runs/:id` | Complete (`completed`) or cancel (`failed`) a run, or edit its summary |
 | POST | `/api/runs/:id/analyze` | AI risk analysis |
+| GET | `/api/runs/:id/flow` | Data-flow report for a run (no model needed) |
 | GET/PATCH | `/api/approvals` | Approval workflow |
 | GET/POST/PATCH | `/api/incidents` | Incident management |
 | GET/POST | `/api/browser-sessions` | Browser sandbox |
