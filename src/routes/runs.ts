@@ -6,6 +6,7 @@ import { analyzeRunRisk, isGeminiConfigured } from '../services/geminiService.ts
 import { finishRun, recordStep, RunServiceError } from '../services/runService.ts';
 import { writeAuditEvent } from '../services/auditService.ts';
 import { requirePermission } from '../middleware/auth.ts';
+import { analyzeFlow, flowGuardOptionsFromEnv, type FlowStep } from '../services/flowGuard.ts';
 
 const router = Router();
 
@@ -46,6 +47,34 @@ router.get('/:id', async (req, res) => {
     res.json(run);
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch run details' });
+  }
+});
+
+// Data-flow report: replays the run through the flow guard, step by step.
+// Works without any model; readable by every role, like the run itself.
+router.get('/:id/flow', async (req, res) => {
+  try {
+    const run = await prisma.run.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, task: true, steps: { orderBy: { sequence: 'asc' }, select: { sequence: true, actionType: true, actionName: true, actionInput: true, actionOutput: true } } },
+    });
+    if (!run) return res.status(404).json({ error: 'Run not found' });
+    const options = flowGuardOptionsFromEnv();
+    const history: FlowStep[] = [];
+    const steps = [];
+    for (const step of run.steps) {
+      const current: FlowStep = { actionType: step.actionType, actionName: step.actionName, input: step.actionInput, output: step.actionOutput };
+      const decision = analyzeFlow(run.task, history, current, options);
+      if (decision.findings.length > 0) {
+        steps.push({ sequence: step.sequence, actionName: step.actionName, riskScore: decision.riskScore, findings: decision.findings });
+      }
+      history.push(current);
+    }
+    const { labels } = analyzeFlow(run.task, history, { actionType: 'reasoning' }, options);
+    res.json({ runId: run.id, labels, steps, riskScore: steps.reduce((m, s) => Math.max(m, s.riskScore), 0) });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: 'Failed to build the data-flow report' });
   }
 });
 
