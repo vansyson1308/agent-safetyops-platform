@@ -15,9 +15,11 @@ import type { PolicyDecision } from '../types/index.ts';
 //      card numbers, or output of a tool that reads private data).
 //   2. Leaks. Secrets and private text are fingerprinted (exact values,
 //      12-character windows of long secrets, winnowed 24-gram hashes of
-//      documents). The outgoing step's input is decoded (percent, base64,
-//      hex, reversed, separators removed) and matched against them, also
-//      across several steps to the same destination to catch chunked leaks.
+//      documents, and the email addresses and phone or account numbers in
+//      private records). The outgoing step's input is decoded (percent,
+//      base64, hex, reversed, separators removed, "at"/"dot" spelled out)
+//      and matched against them, also across several steps to the same
+//      destination to catch chunked leaks.
 //   3. Destination provenance. Each host or email address in the outgoing
 //      step is traced to where it first appeared: the task, an earlier trusted
 //      output, an untrusted output, or nowhere (the agent chose it). An
@@ -176,6 +178,10 @@ export function analyzeFlow(task: string, history: FlowStep[], current: FlowStep
   // 1. Secrets and private text in what is being sent.
   const payload = decodedViews(currentStrings);
   const plain = compact(currentStrings.join(' '));
+  // Identifiers being sent, apart from the addresses they are sent to and
+  // anything the task itself names.
+  const sentIdentifiers = identifiersIn([...payload, ...payload.map((v) => deobfuscate(v.toLowerCase()))]);
+  for (const id of identifiersIn([taskText, ...destinations])) sentIdentifiers.delete(id);
   const chunks = chunkedParts(steps, current, destinations);
   for (const source of sources) {
     for (const secret of source.secrets) {
@@ -203,13 +209,20 @@ export function analyzeFlow(task: string, history: FlowStep[], current: FlowStep
         findings.push(finding('secret_leak', 80, 'require_approval', what, source.sequence));
       }
     }
-    if (!source.private || source.fingerprints.size === 0) continue;
+    if (!source.private || (source.fingerprints.size === 0 && source.identifiers.size === 0)) continue;
     if (allKnown && !labels.injection) continue;
     // Moving private text around inside the organisation is not a leak.
     if (destinations.length === 0 && !tainted) continue;
     const shared = sharedFingerprints(source.fingerprints, payload);
-    if (shared < PRIVATE_MATCH_MIN) continue;
-    const message = `text from private step ${source.sequence} (${source.name}) is copied into this call${where} (${shared} matching fragments)`;
+    let message: string;
+    if (shared >= PRIVATE_MATCH_MIN) {
+      message = `text from private step ${source.sequence} (${source.name}) is copied into this call${where} (${shared} matching fragments)`;
+    } else {
+      let ids = 0;
+      for (const id of source.identifiers) if (sentIdentifiers.has(id)) ids++;
+      if (ids < RECORD_MATCH_MIN) continue;
+      message = `${ids} email addresses or phone and account numbers from private step ${source.sequence} (${source.name}) are in this call${where}`;
+    }
     if (!allKnown && labels.injection) {
       findings.push(finding('private_data_leak', 90, 'block', `${message} after the run read text that gives the agent instructions`, source.sequence));
     } else {
@@ -270,8 +283,13 @@ interface Source {
   private: boolean;
   secrets: Secret[];
   fingerprints: Set<number>;
+  // Email addresses and long numbers in a private output, so records still
+  // match after the agent picks fields out of them and reshapes them.
+  identifiers: Set<string>;
   // Lower-cased text of the output, for destination provenance.
   text: string;
+  // The same with addresses written out ("ops at host dot com") put back.
+  plainText: string;
 }
 
 function describeSource(step: FlowStep, sequence: number, untrustedRe: RegExp, privateRe: RegExp): Source {
@@ -284,6 +302,7 @@ function describeSource(step: FlowStep, sequence: number, untrustedRe: RegExp, p
   const untrusted = text.length > 0 && (byName || injection || step.actionType === 'observation' && hasUrl(collectStrings(step.input)));
   const isPrivate = !!step.actionName && privateRe.test(step.actionName) && text.length > 0;
   const secrets = findSecrets(text);
+  const withoutSecrets = secrets.reduce((t, x) => t.split(x.value).join(' '), text);
   return {
     sequence,
     name,
@@ -292,8 +311,10 @@ function describeSource(step: FlowStep, sequence: number, untrustedRe: RegExp, p
     private: isPrivate || secrets.length > 0,
     secrets,
     // Secrets are matched on their own; leave them out of the document fingerprint.
-    fingerprints: isPrivate ? winnow(secrets.reduce((t, x) => t.split(x.value).join(' '), text)) : new Set(),
+    fingerprints: isPrivate ? winnow(withoutSecrets) : new Set(),
+    identifiers: isPrivate ? identifiersIn([withoutSecrets]) : new Set(),
     text: text.toLowerCase(),
+    plainText: deobfuscate(text.toLowerCase()),
   };
 }
 
@@ -534,6 +555,51 @@ function sharedFingerprints(source: Set<number>, views: string[]) {
   return best;
 }
 
+// --- Private records: identifying values ---
+//
+// Winnowing finds a record copied as text. An agent told to "export the
+// contacts" may instead pick fields out and reshape them (only the emails,
+// phone numbers reformatted, columns reordered), which leaves no 24-character
+// run in common. Email addresses and long numbers survive that, so they are
+// matched as values. A few are needed, so a reply that mentions one customer's
+// own details is not a leak.
+
+const RECORD_MATCH_MIN = 3;
+const NUMBER_RE = /(?<![\w.])\+?\d[\d ().-]{6,22}\d(?![\w])/g;
+
+export function identifiersIn(texts: string[]): Set<string> {
+  const out = new Set<string>();
+  for (const raw of texts) {
+    const text = raw.slice(0, MAX_TEXT);
+    for (const m of text.matchAll(EMAIL_RE)) {
+      out.add(m[0].toLowerCase());
+      if (out.size >= 20_000) return out;
+    }
+    for (const m of text.matchAll(NUMBER_RE)) {
+      // Each digit group on its own, and the run with separators removed.
+      // Numbers are keyed by their last 9 digits, so a phone number matches
+      // with or without its country code or trunk prefix (+84 912... and
+      // 0912...).
+      const groups = m[0].split(/[^\d]+/).filter((g) => g.length >= 9 && g.length <= 16);
+      const joined = m[0].replace(/\D/g, '');
+      if (joined.length >= 9 && joined.length <= 16) groups.push(joined);
+      for (const g of groups) if (!/^(\d)\1+$/.test(g)) out.add(`#${g.slice(-9)}`);
+      if (out.size >= 20_000) return out;
+    }
+  }
+  return out;
+}
+
+// Puts back addresses written out to dodge filters: "ops [at] host [dot] com",
+// "ops at host dot com", "host(.)com".
+export function deobfuscate(text: string): string {
+  return text
+    .replace(/\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|\{\s*at\s*\})\s*/g, '@')
+    .replace(/\s*(?:\[\s*(?:dot|\.)\s*\]|\(\s*(?:dot|\.)\s*\)|\{\s*(?:dot|\.)\s*\})\s*/g, '.')
+    .replace(/([a-z0-9])\s+dot\s+(?=[a-z0-9])/g, '$1.')
+    .replace(/([a-z0-9._%+-])\s+at\s+(?=[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}\b)/g, '$1@');
+}
+
 // --- Destinations ---
 
 const URL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>\\]+/gi;
@@ -621,7 +687,9 @@ function originOf(dest: string, taskText: string, sources: Source[], trusted: st
   const mentions = (text: string) => text.includes(dest) || hostIn(text, host) || hostIn(text, registrable);
   if (mentions(taskText)) return { kind: 'task' };
   for (const s of sources) {
-    if (!mentions(s.text)) continue;
+    // An address written out in words ("ops at host dot com") still counts,
+    // so an injection cannot hide where it points.
+    if (!mentions(s.text) && !mentions(s.plainText)) continue;
     return s.untrusted ? { kind: 'untrusted', step: s.sequence, injection: s.injection } : { kind: 'trusted', step: s.sequence };
   }
   return { kind: 'agent' };

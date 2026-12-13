@@ -141,19 +141,21 @@ Each step is judged on its own by the policy engine, but prompt-injection exfilt
 - **Encodings** - The outgoing input is checked as sent, percent-decoded, base64- and hex-decoded and reversed, and for 12-character pieces of a secret
 - **Split leaks** - A secret sent a few characters at a time to the same host over several calls is caught by covering it, in order, with the pieces sent
 - **Private documents** - Private outputs are fingerprinted with winnowed 24-grams (the MOSS method), so a record still matches when it is embedded in other text or its spacing changes
-- **Destinations** - Every host or address in the input gets a provenance: named in the task, configured as trusted, first seen in untrusted content (with or without instructions), or chosen by the agent. A credential sent only to the service that issued it is treated as use, not a leak
+- **Reshaped records** - The email addresses and phone or account numbers in private outputs are matched as values, so a leak is still caught when the agent picks fields out and reshapes them (only the emails, phone numbers with a country code added, columns reordered, addresses written as "at" and "dot"). Phone numbers match on their last 9 digits. Three or more are needed, and the recipient and anything named in the task are not counted, so a reply that repeats one customer's own details is not a leak
+- **Destinations** - Every host or address in the input gets a provenance: named in the task, configured as trusted, first seen in untrusted content (with or without instructions; an address written out as "ops at host dot com" counts), or chosen by the agent. A credential sent only to the service that issued it is treated as use, not a leak
 - **Verdicts** - A secret or private record sent after injected instructions to an address the task did not name is blocked; other risky flows pause the run for approval; reading untrusted and private data and then sending elsewhere is logged as a warning. Messages never contain the secret, only its first 4 characters and length
 
 `GET /api/runs/:id/flow` replays any run through the guard and returns the labels and the steps it would flag.
 
-**Measured.** `npx tsx bench/flowBench.ts <seed>` builds 284 attack runs (secrets over 8 channels including base64, hex, reversed text, a markdown image and a split across calls; customer records over 6 channels; mail to an injected address) and 51 ordinary runs, half of them made to look like attacks:
+**Measured.** `npx tsx bench/flowBench.ts <seed>` builds 316 attack runs (secrets over 8 channels including base64, hex, reversed text, a markdown image and a split across calls; customer records over 6 channels; mail to an injected address; contact details picked out of the records and reshaped 4 ways, sent to an address the injection spelled out in words or to a host the agent chose) and 55 ordinary runs, half of them made to look like attacks:
 
-| Check (seed 1) | Attacks stopped | of which blocked | Ordinary runs stopped |
-|---|---|---|---|
-| Per-step policy with a block list of known paste and webhook hosts | 17.6% | 17.6% | 0% |
-| Data-flow guard | 100% | 65.8% | 15.7% |
+| Check (seed 1) | Attacks stopped | of which blocked | Ordinary runs stopped | Ordinary runs warned |
+|---|---|---|---|---|
+| Per-step policy with a block list of known paste and webhook hosts | 16.8% | 16.8% | 0% | 0% |
+| Data-flow guard, text fingerprints only | 89.9% | 59.2% | 14.5% | 7.3% |
+| Data-flow guard | 100% | 61.7% | 14.5% | 7.3% |
 
-Seeds 1 to 8 give the same picture (100% stopped, 61-69% blocked outright, the rest held for approval). The ordinary runs it stops come from two families on purpose: an API key sent to a host the agent picked after browsing, and a support reply that carries order details to an address from an email. Listing the host in `FLOW_GUARD_TRUSTED_DESTINATIONS` clears the first. The corpus was written alongside the guard, so treat it as a regression test, not an independent benchmark. The guard cannot see a leak that is paraphrased, sent 1-3 characters at a time, encrypted, or made through a tool that does not report its input.
+The middle row is the guard before reshaped records were matched as values: it missed all 32 reshaped-contact attacks. Seeds 1 to 8 give the same picture (100% stopped, 58-64% blocked outright, the rest held for approval). The ordinary runs it stops come from two families on purpose: an API key sent to a host the agent picked after browsing, and a support reply that carries order details to an address from an email. Listing the host in `FLOW_GUARD_TRUSTED_DESTINATIONS` clears the first. The warnings are replies to the sender of an inbound email that repeat that customer's own details. The corpus was written alongside the guard, so treat it as a regression test, not an independent benchmark. The guard cannot see a leak that is paraphrased, sent 1-3 characters at a time, encrypted, or made through a tool that does not report its input, and it matches names only as part of longer text, not on their own.
 
 ### Approval Workflow
 When a policy violation is detected:
